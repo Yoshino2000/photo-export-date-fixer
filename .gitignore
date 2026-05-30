@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local test data / outputs (never commit personal photos or exports)
+*.csv
+Takeout_整理结果/
+iCloud相册/
+Takeout/
+*.jpg
+*.jpeg
+*.png
+*.heic
+*.mov
+*.mp4
