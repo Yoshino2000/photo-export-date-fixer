@@ -10,10 +10,11 @@ gpth_lite —— 一个更简单好用的 Google 相册 Takeout 整理工具
   2. 把每个照片/视频和它的 .json 元数据配对（处理超长截断名、(1)(2) 重复、-已编辑、[Thumb] 等所有坑）
   3. 从 json 里读出正确的“拍摄时间”和 GPS，写回文件：
         - 修改时间 mtime（零依赖，所有文件类型都生效）
-        - EXIF 拍摄日期 + GPS（jpg，需 `pip install piexif`，无损就地写入）
+        - EXIF 拍摄日期 + GPS（jpg，需 `pip install piexif`；原子写，中断不损坏原图）
   4. 全局按内容去重（同一张照片在“年份文件夹”和“相册文件夹”里只保留一份）
   5. 整理成干净的输出目录（默认按年份，可按年月），相册归属记录到 CSV，信息不丢
   6. 没有 json 的孤儿文件，用 文件名内嵌日期 / 已有EXIF / 文件夹年份 兜底
+  7. 没修上日期/复制失败的，导出一份「待核对清单.csv」供排查
 
 最简单的用法（什么参数都不用记）：
     python gpth_lite.py "D:\\Takeout\\Google 相册"
@@ -22,24 +23,30 @@ gpth_lite —— 一个更简单好用的 Google 相册 Takeout 整理工具
     --out  <目录>      输出目录（默认在 Takeout 同级新建 “Takeout_整理结果”）
     --by   year|month|flat   输出怎么分文件夹（默认 year）
     --move             移动而不是复制（省空间，但会改动原始 Takeout）
-    --in-place         不整理、不复制，只就地修正所有文件的日期/EXIF（最快最安全）
+    --in-place         不整理、不复制，只就地修正所有文件的日期/EXIF（最快，但会改原文件）
     --exif             写入 EXIF 拍摄日期+GPS（需要 piexif）
+    --tz 8             EXIF 写入用的时区偏移(小时)，如 8；不传=本机时区
+    --backup           --in-place 写 EXIF 前给 jpg 存一份 .bak
     --albums copy      额外把相册重建成文件夹（复制一份）；默认只写 CSV 记录
     --dry-run          只预览不动手
-    --delete-json      整理完后删除原始 .json（仅 --in-place / --move 时建议）
+    --delete-json      整理完后删除原始 .json（仅 --in-place / --move 时建议；不可逆）
 
 只想“原地把日期修对、别动我文件结构”：
     python gpth_lite.py "D:\\Takeout\\Google 相册" --in-place --exif
+
+注意：EXIF 拍摄时间按本机/--tz 指定的时区写；mtime 是绝对时刻。重要照片请先备份，并先用 --dry-run 预览。
 """
 
 import os
 import sys
 import re
+import csv
 import json
 import shutil
 import argparse
 import hashlib
-from datetime import datetime, timezone
+import tempfile
+from datetime import datetime, timezone, timedelta
 
 # ----- 可选依赖：piexif（写 jpg 的 EXIF 拍摄日期/GPS） -----
 try:
@@ -47,6 +54,9 @@ try:
     HAS_PIEXIF = True
 except Exception:
     HAS_PIEXIF = False
+
+# 写 EXIF/日期用的时区：None=本机本地时区；--tz 可设为固定偏移
+TZINFO = None
 
 
 # ====================================================================
@@ -96,9 +106,7 @@ FOLDER_YEAR_RE = re.compile(r"(19|20)\d{2}")
 def _strip_edited(name):
     """去掉 -已编辑 / -edited / -EFFECTS-已编辑 等后缀，返回原图名。没有就原样返回。"""
     stem, ext = os.path.splitext(name)
-    # -EFFECTS-已编辑 这种：先去掉末尾的 -<marker>
     for mk in sorted(EDITED_MARKERS, key=len, reverse=True):
-        # 允许 marker 后面跟 (1) 之类，或直接结尾
         m = re.search(r"[-_ ]" + re.escape(mk) + r"$", stem, re.IGNORECASE)
         if m:
             return stem[:m.start()] + ext
@@ -126,13 +134,11 @@ def _json_stem(jname):
     if not jname.lower().endswith(".json"):
         return None, None
     stem = jname[:-5]                       # 去掉 .json
-    # 去掉末尾的 (n)
-    m = re.match(r"^(.*)\((\d+)\)$", stem)
+    m = re.match(r"^(.*)\((\d+)\)$", stem)  # 去掉末尾的 (n)
     index = None
     if m:
         stem, index = m.group(1), m.group(2)
-    # 去掉末尾的 .<supplemental-metadata 的任意前缀>
-    dot = stem.rfind(".")
+    dot = stem.rfind(".")                   # 去掉末尾的 .<supplemental-metadata 的任意前缀>
     if dot != -1:
         tail = stem[dot + 1:].lower()
         if tail and any(tok.startswith(tail) for tok in SUPP_TOKENS):
@@ -150,23 +156,29 @@ def _lcp(a, b):
 
 
 def build_json_index(dir_path, listing):
-    """为一个目录建立 [(json路径, stem, index)] 列表，供配对用。"""
-    idx = []
+    """为一个目录建 json 索引：
+       list  —— [(json路径, stem, index)]，给截断兜底用；
+       exact —— {(stem, index): json路径}，给精确匹配 O(1) 查表用。"""
+    lst, exact = [], {}
     for fn in listing:
         if fn.lower().endswith(".json"):
             stem, index = _json_stem(fn)
             if stem is not None:
-                idx.append((os.path.join(dir_path, fn), stem, index))
-    return idx
+                p = os.path.join(dir_path, fn)
+                lst.append((p, stem, index))
+                exact[(stem, index)] = p
+    return {"list": lst, "exact": exact}
 
 
-def find_json_for(media_name, json_index):
+def find_json_for(media_name, jindex):
     """
-    给一个媒体文件名，在同目录的 json_index 里找最匹配的 json。
-    处理：超长截断（双向前缀）、(1)(2) 重复序号、(10) 本就属于文件名、
-          -已编辑 兜到原图、IMG_0005.MP4 借同主名 HEIC 的 json（动态照片）。
+    给一个媒体文件名，在同目录的 json 索引里找最匹配的 json。
+    处理：超长截断（双向前缀）、(1)(2) 重复序号、(10) 本就属于文件名、-已编辑 兜到原图、
+          重复份没有专属 json 时借原图 json、IMG_0005.MP4 借同主名 HEIC 的 json（动态照片）。
     返回 json 路径或 None。
     """
+    exact, jlist = jindex["exact"], jindex["list"]
+
     # 生成候选目标（媒体侧）：原名 + 去编辑后缀名
     targets = [media_name]
     de = _strip_edited(media_name)
@@ -174,8 +186,8 @@ def find_json_for(media_name, json_index):
         targets.append(de)
 
     # 每个目标生成 (base, index) 候选，(n) 同时按两种含义试：
-    #   字面：(n) 是文件名本身的一部分          -> (整名, None)
-    #   序号：(n) 是 Google 加的重复编号         -> (去掉(n)的名, n)
+    #   字面：(n) 是文件名本身的一部分  -> (整名, None)
+    #   序号：(n) 是 Google 的重复编号  -> (去掉(n)的名, n)
     cands = []
     for t in targets:
         cands.append((t, None))
@@ -183,32 +195,39 @@ def find_json_for(media_name, json_index):
         if midx is not None:
             cands.append((base, midx))
 
+    # 1) 精确匹配：哈希查表 O(1)（绝大多数文件走这里，避免对整目录线性扫）
+    for base, midx in cands:
+        hit = exact.get((base, midx))
+        if hit:
+            return hit
+
+    # 2) 超长截断的前缀兜底：线性扫，取公共前缀最长的
     best, best_score = None, -1
     for base, midx in cands:
-        for jpath, jstem, jidx in json_index:
+        for jpath, jstem, jidx in jlist:
             if (midx or None) != (jidx or None):
                 continue
-            if base == jstem:
-                score = 10000 + len(base)
-            elif jstem.startswith(base) or base.startswith(jstem):
-                # 截断匹配：要求公共前缀够长，避免误配
+            if jstem == base:
+                continue  # 精确已在上一步处理
+            if jstem.startswith(base) or base.startswith(jstem):
                 lcp = _lcp(base, jstem)
                 if lcp < min(len(base), len(jstem)) or lcp < 6:
                     continue
-                score = 1000 + lcp
-            else:
-                continue
-            if score > best_score:
-                best_score, best = score, jpath
-        if best_score >= 10000:
-            break   # 已精确命中
-
+                if 1000 + lcp > best_score:
+                    best_score, best = 1000 + lcp, jpath
     if best is not None:
         return best
 
-    # 末位兜底：动态照片/Live —— 同主名不同扩展名借 json（IMG_0005.MP4 借 IMG_0005.HEIC 的 json）
+    # 3) 重复份 (n) 没有专属 json 时，借原图（同 base、无序号）的 json —— 同一张、同一拍摄时间
+    for base, midx in cands:
+        if midx is not None:
+            hit = exact.get((base, None))
+            if hit:
+                return hit
+
+    # 4) 动态照片/Live：同主名不同扩展名借 json（IMG_0005.MP4 借 IMG_0005.HEIC 的 json）
     stem_noext = os.path.splitext(media_name)[0]
-    for jpath, jstem, jidx in json_index:
+    for jpath, jstem, jidx in jlist:
         if (jidx or None) is None and os.path.splitext(jstem)[0] == stem_noext:
             return jpath
     return None
@@ -220,7 +239,7 @@ def find_json_for(media_name, json_index):
 
 def _dt_from_unix(ts):
     try:
-        return datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone()
+        return datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone(TZINFO)
     except Exception:
         return None
 
@@ -253,7 +272,7 @@ def date_from_exif(path):
         return None
     try:
         ex = piexif.load(path)
-        for ifd, tag in ((  "Exif", piexif.ExifIFD.DateTimeOriginal),
+        for ifd, tag in (("Exif", piexif.ExifIFD.DateTimeOriginal),
                          ("0th", piexif.ImageIFD.DateTime)):
             v = ex.get(ifd, {}).get(tag)
             if v:
@@ -330,7 +349,8 @@ def _deg_to_dms_rational(value):
 
 
 def apply_exif(path, dt, gps):
-    """就地无损写入 jpg 的 EXIF 拍摄日期 + GPS。返回是否写了。"""
+    """写入 jpg 的 EXIF 拍摄日期 + GPS。原子写（临时文件 + os.replace），中断不损坏原图。
+       返回是否写了。"""
     if not HAS_PIEXIF:
         return False
     if os.path.splitext(path)[1].lower() not in (".jpg", ".jpeg"):
@@ -353,7 +373,16 @@ def apply_exif(path, dt, gps):
             ex["GPS"][piexif.GPSIFD.GPSLatitude] = _deg_to_dms_rational(lat)
             ex["GPS"][piexif.GPSIFD.GPSLongitudeRef] = "E" if lng >= 0 else "W"
             ex["GPS"][piexif.GPSIFD.GPSLongitude] = _deg_to_dms_rational(lng)
-        piexif.insert(piexif.dump(ex), path)
+        data = piexif.dump(ex)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", suffix=".tmp")
+        os.close(fd)
+        try:
+            piexif.insert(data, path, new_file=tmp)   # 读原图、写到临时文件
+            os.replace(tmp, path)                      # 原子替换
+        except Exception:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
         return True
     except Exception:
         return False
@@ -363,16 +392,20 @@ def apply_exif(path, dt, gps):
 # 5. 去重
 # ====================================================================
 
-def quick_sig(path, chunk=1 << 17):
-    """文件签名：大小 + 头部 128KB 的 md5。够快也够准用于去重。"""
+def quick_sig(path, chunk=1 << 16):
+    """文件签名：大小 + 头 64KB + 尾 64KB 的 md5。读得少又几乎不可能误撞，
+       避免‘大小相同且开头相同’的不同文件被当成重复而丢弃。"""
     try:
         size = os.path.getsize(path)
         h = hashlib.md5()
         with open(path, "rb") as f:
             h.update(f.read(chunk))
+            if size > chunk * 2:
+                f.seek(-chunk, os.SEEK_END)
+                h.update(f.read(chunk))
         return (size, h.hexdigest())
     except Exception:
-        return (os.path.getsize(path), path)
+        return ("ERR", os.path.abspath(path))   # 读失败：唯一 key，绝不参与去重
 
 
 # ====================================================================
@@ -395,13 +428,12 @@ def iter_media(root):
 
 
 def is_album_folder(rel_dir):
-    """判断某子目录是‘相册’还是‘年份库’。年份库形如 ‘2020 年的照片’ / ‘Photos from 2020’。"""
+    """判断顶层子目录是‘相册’还是‘年份库’。年份库 = 整段除一个年份外没有别的数字，
+       语言无关：‘2020 年的照片’/‘Photos from 2020’/‘Fotos aus 2020’/‘2020’ 都算年份库。"""
     seg = rel_dir.split(os.sep)[0] if rel_dir else ""
     if not seg:
         return False
-    if re.search(r"(年的照片|Photos from )\s*(19|20)\d{2}", seg) or \
-       re.fullmatch(r"(19|20)\d{2}.*照片", seg) or \
-       re.fullmatch(r"(19|20)\d{2}", seg):
+    if re.fullmatch(r"\D*(19|20)\d{2}\D*", seg):
         return False
     return True
 
@@ -424,11 +456,19 @@ def main():
     ap.add_argument("--move", action="store_true", help="移动而非复制")
     ap.add_argument("--in-place", action="store_true", help="不整理，只就地修正日期/EXIF")
     ap.add_argument("--exif", action="store_true", help="写入 EXIF 拍摄日期+GPS（需 piexif）")
+    ap.add_argument("--tz", type=float, default=None,
+                    help="EXIF 写入用的时区偏移(小时)，如 8；不传=本机时区")
+    ap.add_argument("--backup", action="store_true",
+                    help="--in-place 写 EXIF 前给 jpg 存一份 .bak")
     ap.add_argument("--albums", choices=["csv", "copy", "skip"], default="csv",
                     help="相册处理：csv=只记录归属(默认) / copy=重建相册文件夹 / skip=忽略")
-    ap.add_argument("--delete-json", action="store_true", help="处理后删除原始 json")
+    ap.add_argument("--delete-json", action="store_true", help="处理后删除原始 json（不可逆）")
     ap.add_argument("--dry-run", action="store_true", help="只预览不动手")
     args = ap.parse_args()
+
+    global TZINFO
+    if args.tz is not None:
+        TZINFO = timezone(timedelta(hours=args.tz))
 
     root = os.path.abspath(args.takeout)
     if not os.path.isdir(root):
@@ -449,11 +489,14 @@ def main():
     total = len(items)
     print(f"共发现 {total} 个媒体文件，开始配对……\n")
 
-    seen_sig = {}          # 签名 -> 已保留的输出路径
-    album_rows = []        # (输出文件名, 相册名)
+    seen_sig = {}          # 签名 -> 已保留文件的输出路径
+    album_rows = []        # (源文件完整路径, 相册名)
     stat = {"json": 0, "exif": 0, "filename": 0, "folder": 0, "none": 0}
     dup_count = 0
     exif_written = 0
+    mtime_fail = 0
+    copy_fail = []         # (路径, 错误)
+    unmatched = []         # (路径, 'folder'/'none') —— 没拿到精确日期，供排查
     done = 0
 
     for media_path, jindex in items:
@@ -466,6 +509,8 @@ def main():
         jpath = find_json_for(name, jindex)
         dt, src, gps = resolve_date(media_path, jpath)
         stat[src] += 1
+        if src in ("folder", "none"):
+            unmatched.append((media_path, src))
 
         # ---- 去重（in-place 模式不去重，只修日期）----
         if not args.in_place:
@@ -473,7 +518,7 @@ def main():
             if sig in seen_sig:
                 dup_count += 1
                 if is_album_folder(rel_dir) and args.albums != "skip":
-                    album_rows.append((os.path.basename(seen_sig[sig]), rel_dir.split(os.sep)[0]))
+                    album_rows.append((seen_sig[sig], rel_dir.split(os.sep)[0]))
                 continue
 
         # ---- 决定目标路径 ----
@@ -491,7 +536,7 @@ def main():
 
         if args.dry_run:
             if not args.in_place:
-                seen_sig[quick_sig(media_path)] = dst
+                seen_sig[sig] = dst
             continue
 
         # ---- 落地文件 ----
@@ -504,35 +549,44 @@ def main():
                     shutil.copy2(media_path, dst)
             except Exception as e:
                 print(f"  ✗ 复制失败 {name}: {e}")
+                copy_fail.append((media_path, str(e)))
                 continue
-            seen_sig[quick_sig(dst)] = dst
+            seen_sig[sig] = dst           # 复制前算的签名即可（内容相同）
             if is_album_folder(rel_dir) and args.albums != "skip":
-                album_rows.append((os.path.basename(dst), rel_dir.split(os.sep)[0]))
+                album_rows.append((dst, rel_dir.split(os.sep)[0]))
 
-        # ---- 写日期（必须先写 EXIF 再设 mtime：piexif 重写文件会把 mtime 重置成当前时间）----
-        if dt:
-            if args.exif and HAS_PIEXIF:
-                if apply_exif(dst, dt, gps):
-                    exif_written += 1
-            apply_mtime(dst, dt)
-
-        # ---- 删 json ----
-        if args.delete_json and jpath and os.path.exists(jpath) and not args.dry_run:
+        # ---- 可选备份（仅 in-place 写 EXIF 前）----
+        if args.backup and args.in_place and args.exif and HAS_PIEXIF \
+                and os.path.splitext(dst)[1].lower() in (".jpg", ".jpeg"):
             try:
-                os.remove(jpath)
+                if not os.path.exists(dst + ".bak"):
+                    shutil.copy2(dst, dst + ".bak")
             except Exception:
                 pass
 
-    # ---- 相册重建 ----
+        # ---- 写日期（必须先写 EXIF 再设 mtime：piexif 重写文件会把 mtime 重置成当前时间）----
+        if dt:
+            if args.exif and HAS_PIEXIF and apply_exif(dst, dt, gps):
+                exif_written += 1
+            if not apply_mtime(dst, dt):
+                mtime_fail += 1
+
+        # ---- 删 json ----
+        if args.delete_json and jpath and os.path.exists(jpath):
+            try:
+                os.remove(jpath)
+            except Exception as e:
+                print(f"  ✗ 删 json 失败 {os.path.basename(jpath)}: {e}")
+
+    # ---- 相册重建（copy）----
     if args.albums == "copy" and not args.in_place and not args.dry_run and album_rows:
         adir = os.path.join(out, "_相册")
-        for fname, album in album_rows:
-            src = seen_sig_lookup(seen_sig, fname)
-            if src:
+        for srcp, album in album_rows:
+            if srcp and os.path.exists(srcp):
                 d = os.path.join(adir, album)
                 os.makedirs(d, exist_ok=True)
                 try:
-                    shutil.copy2(src, unique_path(os.path.join(d, fname)))
+                    shutil.copy2(srcp, unique_path(os.path.join(d, os.path.basename(srcp))))
                 except Exception:
                     pass
 
@@ -540,11 +594,29 @@ def main():
     if args.albums == "csv" and album_rows and not args.dry_run and not args.in_place:
         csv_path = os.path.join(out, "相册归属.csv")
         os.makedirs(out, exist_ok=True)
-        with open(csv_path, "w", encoding="utf-8-sig") as f:
-            f.write("文件,相册\n")
-            for fname, album in album_rows:
-                f.write(f'"{fname}","{album}"\n')
+        with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["文件", "相册"])
+            for srcp, album in album_rows:
+                w.writerow([os.path.basename(srcp), album])
         print(f"\n相册归属已记录到：{csv_path}")
+
+    # ---- 待核对清单（弱日期 / 复制失败）----
+    report_dir = out if not args.in_place else os.path.dirname(root)
+    if (unmatched or copy_fail) and not args.dry_run:
+        try:
+            os.makedirs(report_dir, exist_ok=True)
+            rpt = os.path.join(report_dir, "待核对清单.csv")
+            with open(rpt, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["文件", "情况"])
+                for p, s in unmatched:
+                    w.writerow([p, "弱日期(只能用文件夹年)" if s == "folder" else "完全无日期"])
+                for p, e in copy_fail:
+                    w.writerow([p, "复制失败: " + e])
+            print(f"待核对清单已导出：{rpt}")
+        except Exception as e:
+            print("  (待核对清单导出失败:", e, ")")
 
     # ---- 报告 ----
     print("\n================ 完成 ================")
@@ -559,16 +631,13 @@ def main():
     print(f"          没找到  : {stat['none']}")
     if args.exif and HAS_PIEXIF:
         print(f"写入 EXIF 张数    : {exif_written}")
+    if mtime_fail:
+        print(f"修改时间写入失败  : {mtime_fail}")
+    if copy_fail:
+        print(f"复制失败          : {len(copy_fail)}")
     if args.dry_run:
         print("（--dry-run 预览，未真正改动任何文件）")
     print("=====================================")
-
-
-def seen_sig_lookup(seen_sig, fname):
-    for sig, p in seen_sig.items():
-        if os.path.basename(p) == fname:
-            return p
-    return None
 
 
 if __name__ == "__main__":

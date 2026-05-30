@@ -6,6 +6,18 @@ Two small, **single-file, zero-dependency Python** scripts that repair the *capt
 
 ---
 
+## 📦 Download & run — no Python needed (Windows)
+
+Not a programmer? Grab the prebuilt Windows app from the [**Releases**](../../releases) page — **no Python, nothing to install:**
+
+1. Open [**Releases**](../../releases) and download **`PhotoDateFixer-windows-x64.zip`**.
+2. Unzip it, open the folder, double-click **`PhotoDateFixer.exe`**.
+3. Follow the menu: pick Google / iCloud → drag your photo folder into the window → choose options → it **previews first and asks before changing anything**.
+
+> Windows only. Antivirus sometimes flags PyInstaller-built EXEs as "unknown" — that's a common false positive, not malware; choose *Run anyway*. Type / paste / drag the folder path (Chinese paths work fine).
+
+---
+
 ## `icloud_fix.py` — Apple / iCloud Privacy Export date fixer ⭐ (the one that fills a real gap)
 
 When you request your data from **privacy.apple.com** ("iCloud Photos, parts 1..N"), the real capture time is **not in the files** — it lives in the `Photo Details*.csv` sidecar tables (`imgName, originalCreationDate, ...`, time as GMT text like `Sunday August 13,2023 4:01 PM GMT`). After unzipping, every file's modified-date becomes the *export day*, so the timeline is scrambled, and many JPEGs have no EXIF at all.
@@ -71,6 +83,10 @@ python gpth_lite.py "D:\Takeout\Google 相册" --in-place --exif   # just fix da
 - **`gpth_lite.py`（Google Takeout）**：这块工具已经很多且更强（immich-go / TheLastGimbus / Neo），本脚本优势只是**单文件、纯标准库、可读可改**，并明确处理中文 **`-已编辑`** 后缀（Neo 的表里是 `-编辑`，可能漏匹配）。真实 1.18 万中文文件实测 98% 命中 JSON。
 
 ⚠ EXIF 写入仅支持 jpg；HEIC/视频只改修改时间。动手前先 `--dry-run`，重要照片请先备份。
+
+### 📦 不会 Python？下载即用（Windows）
+
+到 **[Releases](../../releases)** 页下载 **`PhotoDateFixer-windows-x64.zip`** → 解压 → 双击里面的 **`PhotoDateFixer.exe`**，跟着菜单走（选 Google/iCloud → 把照片文件夹拖进窗口 → 选项 → 先预览、确认后才改）。仅限 Windows；杀软可能误报（PyInstaller 通病，非病毒），点"仍要运行"即可。
 
 ## License
 

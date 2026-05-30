@@ -6,6 +6,14 @@ __pycache__/
 venv/
 env/
 
+# PyInstaller 打包产物（exe 走 GitHub Release 附件，不进 git）
+build/
+build_tmp/
+dist/
+dist_dir/
+*.spec
+*.zip
+
 # OS / editor
 .DS_Store
 Thumbs.db
